@@ -17,19 +17,18 @@ Python 3.13, NumPy 2.5, SciPy 1.18, Matplotlib 3.11. No other dependencies.
 | Path | Contents |
 |---|---|
 | `code/prism_sim.py` | Simulator: environment, PRISM-Exact, PRISM-GreedyRepair, the compared methods, and the ablation variants |
-| `code/run_revision.py`, `code/run_revision2.py` | Main comparison, ablation, and all sensitivity and scalability studies |
-| `code/run_solver.py` | Exhaustive-search checks of both solvers and solver timing |
-| `code/run_trace2.py` | Trace-driven failure timing (Google cluster trace) |
+| `code/run_all.py` | Main comparison, penalty study, ablation, sensitivity, robustness, scalability, and interval studies |
+| `code/run_trace.py` | Trace-driven failure timing (Google cluster trace) |
+| `code/run_nep.py`, `code/reduce_nep_trace.awk` | Demand and background load from the NEP edge trace (Xu et al., IMC 2021) |
+| `code/run_solver.py` | `base`: exhaustive-search check and solver timing; `tight`: gaps when node capacity binds, against a mixed-integer program |
+| `code/estimate.py` | Baum-Welch estimation of the filter parameters from probe outcomes |
 | `code/reduce_google_trace.py` | Reduces the Google machine-event table to per-machine down slots |
-| `code/run_extra.py` | Unmodeled unreliable node, and reliability floors with and without constraint scaling |
-| `code/analyze_revision.py` | Statistics, tables, and figures |
+| `code/analyze.py` | Statistics (bootstrap intervals, Wilcoxon tests with Holm correction, effect sizes) and figures |
+| `code/interval_table.py` | Selected block intervals and slot costs of the interval study |
 | `code/audit.py` | Recomputes the numbers quoted in the paper from the per-seed results |
-| `results/*_per_seed.json` | Per-seed outputs of every run |
-| `results/revision_tables.md` | All result tables |
-| `results/revision_stats.json` | Means, standard deviations, bootstrap confidence intervals, Wilcoxon tests, effect sizes |
-| `results/solver_checks.json` | Solver optimality gaps and run times |
+| `results/*.json` | Per-seed outputs, one file per part of `run_all.py`, plus trace, NEP, and solver results |
+| `results/facts.json`, `results/figures/` | Statistics and figures written by `analyze.py` |
 | `results/dag_workloads.json` | The generated task graphs |
-| `results/figures_revised/` | Figures of the paper |
 | `traces/` | The Google trace used for failure timing |
 
 ## Reproducing the results
@@ -37,23 +36,27 @@ Python 3.13, NumPy 2.5, SciPy 1.18, Matplotlib 3.11. No other dependencies.
 Run from the folder that contains `code/`, `results/`, and `traces/`:
 
 ```
-python3 code/run_revision.py        # about 15 minutes on 2 cores
-python3 code/run_revision2.py       # about 5 minutes
-python3 code/run_solver.py          # about 2 minutes
+python3 code/run_all.py             # or one part: main, sweeps, weights, scale, robust, interval
 python3 code/reduce_google_trace.py traces/google_clusterdata2011_machine_events.csv.gz
-python3 code/run_trace2.py          # about 5 minutes
-python3 code/run_extra.py           # about 10 minutes
-python3 code/analyze_revision.py
-python3 code/audit.py
+python3 code/run_trace.py
+python3 code/run_nep.py              # needs the NEP trace, see Traces
+python3 code/run_solver.py tight
+python3 code/run_solver.py base     # run alone, since it measures time
+python3 code/analyze.py
+python3 code/interval_table.py
+python3 code/audit.py manuscript.tex
 ```
 
-All runs are deterministic for a given seed.
+The full set takes about 30 minutes on 4 cores. All runs are deterministic for a given seed,
+except the measured solver times.
 
 ## Experimental design
 
-- Each run has 240 warm-up slots and 960 evaluation slots. Seeds 1–30 are used, except the
-  weight study (seeds 1–10) and the task-graph, node-count, and gateway studies (seeds 1–10,
-  480 evaluation slots). Long-horizon runs use 6,000 slots and seeds 1–10.
+- Each run has 240 warm-up slots and 960 evaluation slots with seeds 1–30. The weight study, the
+  gateway study, and runs of 6,000 slots or more use seeds 1–10. The task-graph, node-count,
+  interval, and gateway studies use 480 evaluation slots.
+- All compared methods select the block interval with one common rule. `base_delta="fixed"`
+  restores one assigned interval per baseline (`main_fixed` in `results/main.json`).
 - Within a seed, all methods face the same node-state trajectories, bandwidth series, and
   failure draws, so comparisons are paired.
 - All parameters are in `DEFAULT_CFG` at the top of `code/prism_sim.py` and in the parameter
@@ -66,7 +69,7 @@ All runs are deterministic for a given seed.
 
 ## Compared methods
 
-The five published schemes (EEDTO, Valitabar, Hosseinpour, Peng, Cao) are implemented as
+The six published schemes (EEDTO, Valitabar, Hosseinpour, Peng, Cao, FRESCO) are implemented as
 adaptations of their decision principles to the common system model. They are not
 reproductions of the original code, and the learning baseline ("Cao") is a tabular
 Q-learning stand-in. Their decision rules are documented in the class docstrings of
@@ -84,8 +87,13 @@ The Google cluster data are © Google and are redistributed here unchanged under
 [CC-BY 4.0 license](https://creativecommons.org/licenses/by/4.0/), as stated at
 https://github.com/google/cluster-data.
 
-Only the failure timing is taken from the trace. The per-state failure probabilities,
-the workload, and the ledger are modeled.
+In the Google study, only the failure timing is taken from the trace. The per-state failure
+probabilities, the workload, and the ledger are modeled.
+
+The NEP trace (Xu et al., "From Cloud to Edge: A First Look at Public Edge Platforms," IMC 2021)
+may not be redistributed, so neither the trace nor the per-site series are included. Download it
+from https://github.com/xumengwei/EdgeWorkloadsTraces and follow the steps at the top of
+`code/run_nep.py`. The task sizes and the failure probabilities in that study remain modeled.
 
 ## Citation
 

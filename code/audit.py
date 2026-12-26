@@ -1,55 +1,65 @@
-import json, numpy as np, itertools
-from prism_sim import *
-R=json.load(open("results/revision_per_seed.json")); R.update(json.load(open("results/revision2_per_seed.json")))
-S=json.load(open("results/revision_stats.json")); SC=json.load(open("results/solver_checks.json")); T2=json.load(open("results/trace2_per_seed.json"))
-mu=lambda d,k: float(np.nanmean([r[k] for r in d.values()]))
-M=R["main"]["base"]; P="PRISM-GreedyRepair"
-print("== 1. reproducibility: rerun 4 seeds of 4 methods with current code")
-for m in ["Peng","Cao",P,"PRISM-Exact"]:
-    d=max(abs(run(ALL[m],cfg_with(),s)[k]-M[m][str(s)][k]) for s in (1,7,19,30) for k in ["energy","latency","success","confirm"])
-    print("  ",m,"max abs diff",d)
-print("== 2. main table / reductions")
-for m in ["EEDTO","Valitabar","Hosseinpour","Peng","Cao"]:
-    print("  ",m,[round(100*(1-mu(M[P],k)/mu(M[m],k)),1) for k in ["energy","latency","confirm"]],round(mu(M[m],"success"),1),"p_holm max",max(S["tests"][m][k]["p_holm"] for k in S["tests"][m]),"min|r|",min(abs(S["tests"][m][k]["r"]) for k in S["tests"][m]))
-print("   CI PRISM",S[P]["energy"]["ci"],"Peng",S["Peng"]["energy"]["ci"])
-print("   n_off PRISM",mu(M[P],"n_off"),"viol PRISM",mu(M[P],"viol"),"viol EEDTO",mu(M["EEDTO"],"viol"),"n_off Valitabar",mu(M["Valitabar"],"n_off"))
-print("   confirm>20:",[m for m in M if mu(M[m],"confirm")>20])
-e=mu(M[P],"energy")
-print("   noPred +%",100*(mu(M["No prediction"],"energy")/e-1),"lat +%",100*(mu(M["No prediction"],"latency")/mu(M[P],"latency")-1),"PRISM below noPred %",100*(1-e/mu(M["No prediction"],"energy")))
-print("   LyapRep +%",100*(mu(M["Lyap-Rep"],"energy")/e-1),"LastOut +%",100*(mu(M["Lyap-LastOutcome"],"energy")/e-1),"Oracle below %",100*(1-mu(M["Oracle"],"energy")/e),"oracle lat below",100*(1-mu(M["Oracle"],"latency")/mu(M[P],"latency")))
-print("   noABC confirm",mu(M["No blockchain control"],"confirm"),"+%",100*(mu(M["No blockchain control"],"confirm")/mu(M[P],"confirm")-1),"max other change %",max(abs(100*(mu(M["No blockchain control"],k)/mu(M[P],k)-1)) for k in ["energy","latency","success"]))
-print("   noRep/noQR max diff",max(abs(mu(M[v],k)-mu(M[P],k)) for v in ["No reputation","No reliability queue"] for k in ["energy","latency","success","confirm"]))
-print("== 3. rmin / w_r")
-print("  ",{x:(round(mu(R["rmin"][x][P],"energy"),1),round(mu(R["rmin"][x][P],"success"),2)) for x in R["rmin"]})
-for e_ in ["wr_correct","wr_misspec"]: print("  ",e_,{x:(round(mu(R[e_][x][P],"energy"),1),round(mu(R[e_][x][P],"success"),2)) for x in R[e_]})
-print("== 4. failure sweep / persistence")
-F=R["failsweep"]
-for x in F:
-    nb={m:mu(F[x][m],"energy") for m in ["Hosseinpour","Peng","Cao"]}; b=min(nb,key=nb.get)
-    print("  ",x,"PRISM E",round(mu(F[x][P],"energy")),"best base",b,round(100*(1-mu(F[x][P],"energy")/nb[b]),1),"pred saving",round(100*(1-mu(F[x][P],"energy")/mu(F[x]["No prediction"],"energy")),1),"succ PRISM/Peng/Cao",[round(mu(F[x][m],"success"),1) for m in [P,"Peng","Cao"]],"all non-oracle lowest?",all(mu(F[x][P],"energy")<mu(F[x][m],"energy") for m in F[x] if m not in (P,"Oracle")))
-for x in R["persistence"]: print("   pers",x,"saving",round(100*(1-mu(R["persistence"][x][P],"energy")/mu(R["persistence"][x]["No prediction"],"energy")),1))
-print("== 5. misspec")
-for e_ in ["misspec_pB","misspec_g","misspec_gh"]: print("  ",e_,{x:(round(mu(R[e_][x][P],"energy")),round(mu(R[e_][x][P],"success"),1)) for x in R[e_]})
-print("== 6. bandwidth / burst")
-for x in R["bandwidth"]: d=R["bandwidth"][x]; print("  bw",x,"vs Peng %",round(100*(1-mu(d[P],"energy")/mu(d["Peng"],"energy")),1),"lowest lat/conf",all(mu(d[P],k)<mu(d[m],k) for m in d if m!=P for k in ["latency","confirm"]),"succ",round(mu(d[P],"success"),1),round(mu(d["Cao"],"success"),1))
-b=R["burst"]; print("  burst",round(mu(b["0.0"][P],"energy")),round(mu(b["0.4"][P],"energy")),round(100*(mu(b["0.4"][P],"energy")/mu(b["0.0"][P],"energy")-1),1),"vs Peng",round(100*(1-mu(b["0.4"][P],"energy")/mu(b["0.4"]["Peng"],"energy")),1))
-print("== 7. scale")
-for e_ in ["dagN_scaledB","dagN"]:
-    for x in R[e_]:
-        d=R[e_][x]; print("  ",e_,x,{m:[round(mu(d[m],k),1) for k in ["energy","latency","makespan","success","confirm"]] for m in ["Peng","Cao",P]},"lowest E",min(d,key=lambda m:mu(d[m],"energy")),"lowest lat",min(d,key=lambda m:mu(d[m],"latency")),"lowest mk",min(d,key=lambda m:mu(d[m],"makespan")),"lowest conf",min(d,key=lambda m:mu(d[m],"confirm")))
-for x in R["dagK"]: d=R["dagK"][x]; print("   K",x,round(100*(1-mu(d[P],"energy")/mu(d["Peng"],"energy")),1),"lowest",min(d,key=lambda m:mu(d[m],"energy")))
-for x in R["gateways"]: d=R["gateways"][x]; bb=min((m for m in d if m!=P),key=lambda m:mu(d[m],"energy")); print("   G",x,bb,round(100*(1-mu(d[P],"energy")/mu(d[bb],"energy")),1),"lat PRISM/Peng",round(mu(d[P],"latency"),1),round(mu(d["Peng"],"latency"),1))
-print("== 8. validators / bmax / V")
-v=R["validators"]; print("  ",{x:[round(mu(v[x][P],k),2) for k in ["confirm","energy","throughput","success"]] for x in v},"lowest conf all",all(mu(v[x][P],"confirm")<mu(v[x][m],"confirm") for x in v for m in v[x] if m!=P),"gap",[round(mu(v[x]["No blockchain control"],"confirm")-mu(v[x][P],"confirm"),1) for x in v])
-print("   bmax",{x:round(mu(R["bmax"][x][P],"confirm"),2) for x in R["bmax"]},"long",{x:round(mu(R["bmax_long"][x][P],"confirm"),2) for x in R["bmax_long"]},"E",{x:round(mu(R["bmax"][x][P],"energy")) for x in R["bmax"]})
-print("   V slack",{x:round(mu(R["vsweep"][x][P],"energy"),1) for x in R["vsweep"]}); print("   V bind",{x:[round(mu(R["v_binding"][x][P],k),2) for k in ["QB","confirm","cost"]] for x in R["v_binding"]})
-print("== 9. weights")
-led=dict(energy=0,latency=0,success=0,confirm=0);a4=0;mn=9;worst=0;best=0;smax=0;cmin=99
-for x,dm in R["weights"].items():
-    Pm=dm["PRISM-Exact"];B=[d for m,d in dm.items() if m!="PRISM-Exact"]
-    b=dict(energy=min(mu(d,"energy") for d in B),latency=min(mu(d,"latency") for d in B),success=max(mu(d,"success") for d in B),confirm=min(mu(d,"confirm") for d in B))
-    w=dict(energy=mu(Pm,"energy")<b["energy"],latency=mu(Pm,"latency")<b["latency"],success=mu(Pm,"success")>b["success"],confirm=mu(Pm,"confirm")<b["confirm"])
-    for k in led: led[k]+=w[k]
-    a4+=all(w.values()); mn=min(mn,sum(w.values())); r=100*(mu(Pm,"energy")/b["energy"]-1); worst=max(worst,r); best=min(best,r); smax=max(smax,mu(Pm,"success")); cmin=min(cmin,mu(Pm,"confirm"))
-print("  ",led,"all4",a4,"min led",mn,"worst +%",round(worst,1),"best %",round(best,1),"succ max",round(smax,1),"conf min",round(cmin,1))
-print("== 10. solver"); print("  ",json.dumps(SC["base"])); print("  ",{n:(round(s["exact_ms"],3),round(s["greedy_ms"],3),round(s["exact_ms"]/s["greedy_ms"],1),s["gap_max"]) for n,s in SC["scale"].items()})
+"""Recomputes the numbers quoted in Section V from results/*.json and checks that each one appears in the manuscript.
+Usage: python3 code/audit.py manuscript.tex"""
+import json,sys,re,numpy as np
+L=lambda f: json.load(open(f"results/{f}.json"))
+M,W,WT,S,R,T=(L(f) for f in("main","sweeps","weights","scale","robust","trace")); F=L("facts"); P="PRISM-GreedyRepair"
+tex=re.sub(r"\s+"," ",open(sys.argv[1]).read()).replace("{,}",",")
+mu=lambda d,k: float(np.nanmean([r[k] for r in d.values()])); b=M["main"]["base"]; bad=0; n=0
+def c(name,val,fmt,near):
+    """near: a phrase of the text; the formatted value must occur within 260 characters of it."""
+    global bad,n; s=format(val,fmt); n+=1
+    ok=any(re.search(r"(?<![\d.,])"+re.escape(s)+r"(?![\d]|,\d|\.\d)",tex[max(0,m.start()-260):m.end()+260]) for m in re.finditer(re.escape(near),tex))
+    if not ok: bad+=1; print("CHECK",name,s,"near",near)
+red=lambda a,b_: 100*(1-a/b_); E=lambda B,m:mu(B[m],"energy"); LAT=lambda B,m:mu(B[m],"latency"); SU=lambda B,m:mu(B[m],"success"); CO=lambda B,m:mu(B[m],"confirm")
+q="Table~\\ref{tab:main} reports"
+c("E",E(b,P),",.0f",q); c("vF",red(E(b,P),E(b,"FRESCO")),".1f",q); c("vE",red(E(b,P),E(b,"EEDTO")),".1f",q); c("L",LAT(b,P),",.0f",q)
+q="latency of 1,317 s"; c("LP",red(LAT(b,P),LAT(b,"Peng")),".1f",q); c("LE",red(LAT(b,P),LAT(b,"EEDTO")),".1f",q); c("SC",SU(b,"Cao"),".1f",q); c("SF",SU(b,"FRESCO"),".1f",q)
+q="is not the lowest. Cao confirms"; c("CC",CO(b,"Cao"),".1f",q); c("nC",mu(b["Cao"],"n_off"),".1f",q); c("nP",mu(b[P],"n_off"),".1f",q)
+for m in (P,"FRESCO"):
+    for v in F["main"][m]["energy"]["ci"]: c("ci",v,",.0f","95\\% confidence interval of the energy")
+assert all(F["main"][m][k]["p"]<1e-3 and abs(F["main"][m][k]["r"])>=0.98 for m in ("EEDTO","Valitabar","Peng","Cao","FRESCO") for k in("energy","latency","success","confirm"))
+q="controllers without the filter"; c("LR",-red(E(b,"Lyap-Rep"),E(b,P)),".1f",q); c("LL",-red(E(b,"Lyap-LastOutcome"),E(b,P)),".1f",q); c("O",E(b,"Oracle"),".0f",q); c("Ov",red(E(b,"Oracle"),E(b,P)),".1f",q)
+c("viol",mu(b[P],"viol"),".3f","deadline-violation share"); c("violE",mu(b["EEDTO"],"viol"),".3f","only method that exceeds")
+gap=E(b,"Peng")-E(b,P); gnp=mu(b["Peng"],"energy_np")-mu(b[P],"energy_np"); q="PRISM saves against Peng"; c("gap",gap,".0f",q); c("pen",100*(1-gnp/gap),".0f",q); c("npen",100*gnp/gap,".0f",q)
+for m in (P,"Peng","FRESCO","Valitabar"): c("np "+m,mu(b[m],"energy_np"),",.0f","the same runs give")
+PUB=["EEDTO","Valitabar","Peng","Cao","FRESCO"]; best=lambda B,k:min(mu(B[m],k) for m in PUB)
+for k,q in(("energy","lowest energy at every penalty"),("latency","lowest energy at every penalty")):
+    v=[red(mu(B[P],k),best(B,k)) for B in M["sla"].values()]; c("min"+k,min(v),".1f",q); c("max"+k,max(v),".1f",q)
+B=M["sla"]["0"]; q="Without any penalty it uses"; c("p0",E(B,P),".0f",q); c("p0P",E(B,"Peng"),".0f",q); c("s0",SU(B,P),".1f","At zero penalty"); c("s0F",SU(B,"FRESCO"),".1f","At zero penalty"); c("s0E",SU(B,"EEDTO"),".1f","At zero penalty")
+assert all(SU(M["sla"][k],P)>max(SU(M["sla"][k],m) for m in PUB) for k in("500","800","1200","1800")) and not SU(M["sla"]["200"],P)>SU(M["sla"]["200"],"EEDTO")
+q="stationary failure probability raises"; c("npE",-red(E(b,"No prediction"),E(b,P)),".1f",q); c("npL",-red(LAT(b,"No prediction"),LAT(b,P)),".1f",q); c("st",-red(E(b,"Static placement"),E(b,P)),".1f","static placement, selected")
+c("c10",CO(b,"No blockchain control"),".1f","A fixed interval of 10 s"); assert all(set(r["deltas"])=={"5.0"} for r in b[P].values())
+B=R["badnode"]; c("bad",E(B["2"],P),",.0f","in its healthy state"); c("badP",E(B["base"],"Peng"),",.0f","in its healthy state")
+f=WT["floor"]; fl=WT["floor_long"]; q="removes the mismatch"; c("f1",SU(f["1000|0.985"],P),".2f",q); c("f2",SU(fl["1000|0.985"],P),".2f",q); q="is not met within these"; c("f3",E(f["1000|0.985"],P),",.0f",q); c("f4",E(f["1|0.985"],P),",.0f",q); c("f5",SU(f["1000|0.99"],P),".2f",q); c("f6",SU(fl["1000|0.99"],P),".2f",q); c("f7",E(f["1000|0.99"],P),",.0f",q)
+B=W["failsweep"]; q="grows from 949 J"; c("s05",E(B["0.5"],P),",.0f",q); c("s15",E(B["1.5"],P),",.0f",q); q="against FRESCO at scale 0.5"; c("a",red(E(B["0.5"],P),E(B["0.5"],"FRESCO")),".1f",q); c("b",red(E(B["1.5"],P),E(B["1.5"],"Peng")),".1f",q)
+q="The saving of prediction grows"; c("p1",red(E(B["0.5"],P),E(B["0.5"],"No prediction")),".1f",q); c("p2",red(E(B["1.5"],P),E(B["1.5"],"No prediction")),".1f",q)
+for m in("Peng","Cao",P): c("su",SU(B["0.5"],m),".1f","At scale 0.5, Peng")
+B=W["persistence"]; q="degraded phase at a fixed"; c("l4",red(E(B["4"],P),E(B["4"],"No prediction")),".1f",q); c("l.5",red(E(B["0.5"],P),E(B["0.5"],"No prediction")),".1f",q); c("lF",E(B["0.5"],"FRESCO"),",.0f",q); c("lP",E(B["0.5"],P),",.0f",q)
+C=R["commission"]; v=[k for k in C if k!="250"]; q="slots of data, the energy"; c("ce",min(E(C[k],P) for k in v),",.0f",q); c("cE",max(E(C[k],P) for k in v),",.0f",q); c("cs",min(SU(C[k],P) for k in v),".1f",q); c("cS",max(SU(C[k],P) for k in v),".1f",q); c("c250",SU(C["250"],P),".1f","With 250 slots")
+B=[W[e][k][P] for e in("misspec_pB","misspec_g","misspec_gh") for k in("0.75","1.25")]; q="Within $\\pm25\\%$"
+for k,ff in(("energy",",.0f"),("success",".1f")): c("m",min(mu(x,k) for x in B),ff,q); c("m",max(mu(x,k) for x in B),ff,q)
+c("ms",SU(W["misspec_pB"]["0.5"],P),".1f","Half of the true"); c("mg",E(W["misspec_g"]["2.0"],P),",.0f","Half of the true")
+v=[E(B,P) for B in R["drift"].values()]; q="oscillates by up to"; c("d",min(v),",.0f",q); c("D",max(v),",.0f",q)
+B=R["corr"]; q="Failures shared by all nodes are harder"; c("k5",E(B["0.5"],P),",.0f",q); c("k1",E(B["1.0"],P),",.0f",q); c("k1F",E(B["1.0"],"FRESCO"),",.0f",q); c("ks",red(E(B["1.0"],P),E(B["1.0"],"No prediction")),".1f","saving of prediction then falls")
+B=W["bandwidth"]; q="lowest energy and latency throughout"; c("bw",red(E(B["0.5"],P),E(B["0.5"],"Peng")),".1f",q); c("bw2",red(E(B["2.0"],P),E(B["2.0"],"Peng")),".1f",q); c("bs",SU(B["2.0"],P),".1f",q); c("bC",SU(B["2.0"],"Cao"),".1f",q)
+B=W["burst"]["0.4"]; q="bursts that cover"; c("bu",E(B,P),",.0f",q); c("bi",-red(E(B,P),E(b,P)),".1f",q); c("bv",red(E(B,P),E(B,"Peng")),".1f",q)
+D=S["dagN_scaledB"]; q="for 10 to 100 tasks, by"; v=[red(E(D[N],P),E(D[N],"Peng")) for N in D]; c("dg",min(v),".1f",q); c("dG",max(v),".1f",q); ms=lambda N,m:mu(D[N][m],"makespan"); c("m20",red(ms("20",P),ms("20","Peng")),".1f",q); c("m100",red(ms("100",P),ms("100","Peng")),".1f",q)
+q="For 10 tasks Valitabar finishes"; c("v",ms("10","Valitabar"),",.0f",q); c("v",ms("10",P),",.0f",q); c("v",ms("50","EEDTO"),",.0f",q); c("v",ms("50",P),",.0f",q)
+B=S["dagN"]; q="With the bound kept at"; c("u",-red(E(B["50"],P),E(B["50"],"Peng")),".1f",q); c("u",-red(E(B["100"],P),E(B["100"],"Peng")),".1f",q)
+v=[red(E(B_,P),E(B_,"Peng")) for B_ in S["dagK"].values()]; q="With 20 tasks and 3 to 20"; c("K",min(v),".1f",q); c("K",max(v),".1f",q)
+for G in("1","2","8"): c("G"+G,red(E(S["gateways"][G],P),best(S["gateways"][G],"energy")),".1f","energy lead over the best baseline")
+B=T["trace"]; q="Table~\\ref{tab:trace} gives"; c("t",E(B,P),".0f",q)
+for m in("FRESCO","Cao","Peng"): c("t"+m,red(E(B,P),E(B,m)),".1f",q)
+c("tl",red(LAT(B,P),LAT(B,"FRESCO")),".1f",q); q="PRISM does not lead in success"; c("ts",SU(B,P),".1f",q); c("tP",SU(B,"Peng"),".1f",q); c("tc",CO(B,"Cao"),".1f",q); c("tp",CO(B,P),".1f",q)
+q="Without the penalty term, PRISM uses"; c("tn",mu(B[P],"energy_np"),".0f",q); c("tnF",red(mu(B[P],"energy_np"),mu(B["FRESCO"],"energy_np")),".1f",q); c("tx",E(T["trace_nopen"],"Peng"),".0f",q); c("ty",E(T["trace_nopen"],P),".0f",q)
+
+for m in(P,"FRESCO"):
+    for v in F["trace"][m]["energy"]["ci"]: c("tci",v,",.0f","775, 802")
+assert all(F["dag"][N]["Peng"]["energy"]["p"]<1e-3 for N in F["dag"]) and all(F["dag"][N]["Peng"]["makespan"]["p"]<1e-3 for N in("20","100"))
+q="of the variant without it, and"; c("tv",red(E(B,P),E(B,"No prediction")),".1f",q); c("to",-red(E(B,P),E(B,"Oracle")),".1f",q); c("sy",E(T["synthetic"],P),".0f",q); c("no",E(T["trace_nominal"],P),",.0f","gains require a fitted filter")
+B=W["validators"]["25"]; q="instead of 4 validators"; c("v25",CO(B,P),".1f",q); c("v25",E(B,P),",.0f",q); c("v25",CO(B,"Cao"),".1f",q)
+B=WT["bmax_long"]; q="the reported delay can be compared"; c("b12",CO(W["bmax"]["12"],P),".1f",q); c("b12",CO(B["12"],P),".1f",q); c("b10",CO(W["bmax"]["10"],P),".1f",q); c("b10",CO(B["10"],P),".1f",q)
+D=L("nep"); a,g=D["nep"],D["nep_google"]; q="With the synthetic failures of"
+c("n1",E(a,P),",.0f",q); c("n2",red(E(a,P),E(a,"Peng")),".1f",q); c("n3",red(LAT(a,P),LAT(a,"Peng")),".1f",q); c("n4",SU(a,P),".1f",q); c("n5",SU(a,"Cao"),".1f","against 97.2")
+q="Google failure timing is used as well"; c("n6",E(g,P),",.0f",q); c("n7",E(g,"Peng"),",.0f",q); c("n8",SU(g,P),".1f","is the highest. Prediction"); q="energy in the first case"; c("n9",red(E(a,P),E(a,"No prediction")),".1f",q); c("n10",red(E(g,P),E(g,"No prediction")),".1f",q); c("n11",D["info"]["mean_active"],".1f","tasks are active")
+print(n,"numbers checked,",bad,"to check")

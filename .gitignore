@@ -1,2 +1,6 @@
 __pycache__/
 *.pyc
+*.log
+old/
+traces/nep_site30.csv
+Full_trace*

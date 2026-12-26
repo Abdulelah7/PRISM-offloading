@@ -31,7 +31,7 @@ DEFAULT_CFG = dict(
     # bandwidth AR(1), selected by grid search on calibration seeds
     bw_mec=(0.004, 0.016), bw_mcc=(0.0008, 0.004),     # Mbps (calibrated)
     rho_b=0.8,
-    # --- reliability (paper Table II) ---
+    # --- reliability (parameter table of the paper) ---
     pG_mec=0.02, pG_mcc=0.01,
     pB_mec=[0.50, 0.55, 0.60], pB_mcc=0.25,
     g_mec=[0.06, 0.07, 0.08], g_mcc=0.06,
@@ -66,6 +66,12 @@ DEFAULT_CFG = dict(
     qr_scale=1.0,                # scaling of the reliability constraint (1 = unscaled)
     filt_pG_mec=None,            # healthy failure probability the filter assumes (None = true value)
     trace_state=None,            # 0/1 failure-prone indicator per slot taken from a trace
+    base_delta="cost",           # interval of the compared methods: "cost" = min lam_E*E^bc + lam_B*T^bc, "fixed" = delta_* above
+    corr=0.0,                    # share of slots in which all nodes use one common transition draw
+    drift_amp=0.0, drift_period=480,   # g_l(t) = g_l (1 + drift_amp sin(2 pi t / drift_period))
+    filt_params=None,            # dict(g,h,pB,pG) of per-location arrays used by the filter instead of the true values
+    load_trace=None,             # background CPU share of the MEC nodes per slot, one sequence per site
+    active=None,                 # number of tasks active in each slot (first n tasks); None = all
 )
 
 
@@ -110,9 +116,15 @@ class Environment:
         cur = rng.random(M) < pi
         cur[0] = False
         u = rng.random((Tt, M))
+        if cfg.get("corr", 0.0) > 0:        # a shared uniform keeps every node's own chain exact
+            rc = np.random.default_rng(seed + 9191)
+            shared = rc.random(Tt) < cfg["corr"]
+            u = np.where(shared[:, None], rc.random(Tt)[:, None], u)
+        amp, per = cfg.get("drift_amp", 0.0), cfg.get("drift_period", 480)
         for t in range(Tt):
             # transition at the start of each slot
-            nxt = np.where(cur, u[t] >= self.h, u[t] < self.g)
+            gt = self.g * (1 + amp * math.sin(2 * math.pi * t / per)) if amp else self.g
+            nxt = np.where(cur, u[t] >= self.h, u[t] < gt)
             nxt[0] = False
             cur = nxt
             st[t] = cur
@@ -152,6 +164,15 @@ class Environment:
                 u2 = r2.random(M)
                 b = np.where(b, u2 < stay, u2 < enter)
                 ct[t, 1:-1] = np.where(b[1:-1], self.cap[1:-1] * cfg["burst_cap"], self.cap[1:-1])
+            self.cap_t = ct
+        lt = cfg.get("load_trace")
+        if lt is not None:                        # capacity left by the background load of a real edge site
+            r4 = np.random.default_rng(seed + 5151)
+            ct = np.tile(self.cap, (Tt, 1))
+            for l in range(1, M - 1):
+                b = np.asarray(lt[int(r4.integers(len(lt)))], float)
+                off = int(r4.integers(len(b)))
+                ct[:, l] = self.cap[l] * (1 - b[(off + np.arange(Tt)) % len(b)])
             self.cap_t = ct
 
 
@@ -221,6 +242,9 @@ class Base:
         self.fpG = env.pG.copy()
         if cfg.get("filt_pG_mec") is not None:
             self.fpG[1:-1] = cfg["filt_pG_mec"]
+        fp = cfg.get("filt_params")
+        if fp is not None:
+            self.fg, self.fh, self.fpB, self.fpG = (np.asarray(fp[k], float).copy() for k in ("g", "h", "pB", "pG"))
         self.beta = np.where(self.fg + self.fh > 0, self.fg / (self.fg + self.fh), 0.0)
         # model-free last-outcome predictor: counts [node, last outcome] -> (fails, uses)
         self.lo_cnt = np.zeros((M, 2, 2)); self.lo_last = np.zeros(M, dtype=int)
@@ -274,6 +298,15 @@ class Base:
         self.update_rep(outcomes)
         self.last_bw = self.env.bwt[t].copy()
         self.n_prev = int(sum(1 for l in x if l != 0))
+
+    def interval(self, x, fixed):
+        """Block interval of a compared method: the cheapest one for its record count,
+        or the fixed value when base_delta = "fixed"."""
+        cfg = self.cfg
+        if cfg["base_delta"] == "fixed":
+            return fixed
+        n = sum(1 for l in x if l)
+        return min(cfg["D"], key=lambda d: cfg["lam_E"] * ebc(cfg, n, d) + cfg["lam_B"] * tbc(cfg, n, d))
 
     @staticmethod
     def fit_capacity(env, x, order_cost):
@@ -346,6 +379,27 @@ class PRISM(Base):
         return min(self.deltas(), key=lambda d: self.psi(n, d))
 
     # --- Algorithm 1 --------------------------------------------------------
+    def solve_sort(self, phi):
+        """Exact without capacity limits: sort by the best offloading saving, scan the count."""
+        N = len(phi)
+        lstar = phi[:, 1:].argmin(1) + 1
+        diff = phi[np.arange(N), lstar] - phi[:, 0]
+        order = np.argsort(diff, kind="stable")
+        S = float(phi[:, 0].sum()); ds = diff[order].tolist()
+        best, bc, bd = float("inf"), 0, self.deltas()[0]
+        for c in range(N + 1):
+            if c:
+                S += ds[c - 1]
+            for d in self.deltas():
+                J = S + self.psi(c, d)
+                if J < best:
+                    best, bc, bd = J, c, d
+        x = [0] * N
+        for v in order[:bc]:
+            x[v] = int(lstar[v])
+        return x, bd
+
+    # --- dynamic program over the offload count, kept for the solver study ---
     def solve_exact(self, phi):
         env = self.env
         N, M = env.N, env.M
@@ -383,11 +437,11 @@ class PRISM(Base):
         until a full pass changes nothing or P_max passes are done."""
         env, cfg = self.env, self.cfg
         N, M = env.N, env.M
-        d = self.best_delta(self.n_prev)                                   # line 2
-        # line 3: tasks with the largest offloading benefit choose first
+        d = self.best_delta(self.n_prev)                                   # line 3
+        # line 4: tasks with the largest offloading benefit choose first
         order = sorted(range(N), key=lambda v: -(phi[v, 0] - phi[v, 1:].min()))
         x = [0] * N; n = 0; load = np.zeros(M)
-        for v in order:                                                     # lines 4-5
+        for v in order:                                                     # lines 5-6
             best_l, best_c = 0, phi[v, 0]
             step = self.psi(n + 1, d) - self.psi(n, d)
             for l in range(1, M):
@@ -431,18 +485,18 @@ class PRISM(Base):
             return bl
 
         allL = range(M)
-        for _ in range(cfg["P_max"]):                                       # repair loop
+        for _ in range(cfg["P_max"]):                                       # lines 7-20
             accepted = False
-            for v in range(N):                                              # latency repair
+            for v in range(N):                                              # lines 9-10: latency repair
                 if tn[v, x[v]] > env.deadline[v]:
                     l = best_move(v, allL)
                     if l is not None: move(v, l); accepted = True
             safe = [0] + sorted(range(1, M), key=lambda l: -self.R[l])
-            for v in range(N):                                              # reliability repair
+            for v in range(N):                                              # lines 11-12: reliability repair
                 if x[v] and p[x[v]] > cfg["p_thr"]:
                     l = best_move(v, [l for l in safe if p[l] <= cfg["p_thr"]])
                     if l is not None: move(v, l); accepted = True
-            if tbc(cfg, n, d) > cfg["Bmax"]:                                # confirmation repair
+            if tbc(cfg, n, d) > cfg["Bmax"]:                                # lines 13-16: confirmation repair
                 d2 = self.best_delta(n)
                 if d2 != d:
                     d = d2; psi_cache.clear(); accepted = True
@@ -452,10 +506,10 @@ class PRISM(Base):
                         move(v, 0); accepted = True
                     else:
                         break
-            for v in range(N):                                              # cost refinement
+            for v in range(N):                                              # line 17: cost refinement
                 l = best_move(v, allL)
                 if l is not None: move(v, l); accepted = True
-            # count repair: exchange, or add/drop up to three tasks at once, so the
+            # line 18: exchange, or add/drop up to three tasks at once, so the
             # search can cross the steps that block creation puts in the batch term
             def best_off(v):
                 c = [(phi[v, l], l) for l in range(1, M) if load[l] + env.omega[v] <= env.cap[l]]
@@ -481,7 +535,7 @@ class PRISM(Base):
                         c_, l_ = best_off(v)
                         if l_: move(v, l_)
                 accepted = True
-            d2 = self.best_delta(n)                                         # eq. (abc)
+            d2 = self.best_delta(n)                                         # line 19
             if d2 != d:
                 d = d2; accepted = True
             if not accepted:
@@ -492,12 +546,29 @@ class PRISM(Base):
         phi = self.phi(t)
         t0 = time.perf_counter()
         if self.solver == "exact":
+            x, d = self.solve_sort(phi)
+        elif self.solver == "dp":
             x, d = self.solve_exact(phi)
         else:
             x, d = self.solve_greedy(phi)
         x = self.fit_capacity(self.env, x, phi)
         self.solve_time += time.perf_counter() - t0
         return x, d
+
+
+class StaticPlacement(PRISM):
+    """Ablation: the placement is fixed once from mean bandwidth and stationary failure
+    probabilities; only the block interval is chosen in every slot."""
+    def __init__(self, env, cfg):
+        super().__init__(env, cfg, "exact", predict=False, name="Static placement")
+        self.x0 = None
+
+    def decide(self, t):
+        if self.x0 is None:
+            self.x0, _ = self.solve_sort(self.phi(t))
+            self.x0 = self.fit_capacity(self.env, self.x0, self.phi(t))
+        n = sum(1 for l in self.x0 if l)
+        return list(self.x0), self.best_delta(n)
 
 
 class EEDTO(Base):
@@ -517,7 +588,7 @@ class EEDTO(Base):
                 + self.QT * viol
             if J < best:
                 best, bx = J, x
-        return bx, cfg["delta_eedto"]
+        return bx, self.interval(bx, cfg["delta_eedto"])
 
 
 class PerTaskNominal(Base):
@@ -553,7 +624,7 @@ class Hosseinpour(PerTaskNominal):
 
     def decide(self, t):
         x = self.place(self.task_costs())
-        return x, self.cfg["delta_hoss"]
+        return x, self.interval(x, self.cfg["delta_hoss"])
 
 
 class Peng(PerTaskNominal):
@@ -567,7 +638,43 @@ class Peng(PerTaskNominal):
         p = 1.0 - self.R; p[0] = 0.0
         cost = (cfg["lam_E"] * (en + p[None, :] * erec[:, None])
                 + cfg["lam_T"] * (tn + p[None, :] * trec[:, None]))
-        return self.place(cost), cfg["delta_peng"]
+        x = self.place(cost)
+        return x, self.interval(x, cfg["delta_peng"])
+
+
+class Fresco(PerTaskNominal):
+    """FRESCO adapted to the common model (Zilic et al.).
+
+    Kept from the source: the linear on-chain reputation R <- (1-w) R + w inc with the
+    incentive inc = max((deadline - response time) / deadline, 0), its weight w = 0.3, the
+    reputation threshold equal to the k-th highest score, and the placement that minimizes a
+    weighted score of response time and energy among the servers that pass it, with the
+    deadline as a constraint. The score uses the common weights lam_T and lam_E. Resource
+    price is not part of the common model. A task with no admissible server runs locally."""
+    name = "FRESCO"
+
+    def __init__(self, env, cfg, omega_r=0.3, k=2):
+        super().__init__(env, cfg)
+        self.w, self.k = omega_r, k
+        self.score = np.full(env.M, 1.0)        # optimistic start: every server is tried
+
+    def decide(self, t):
+        env, cfg = self.env, self.cfg
+        tn, en = nominal_time_energy(env, self.last_bw)
+        cost = cfg["lam_E"] * en + cfg["lam_T"] * tn
+        rp = np.sort(self.score[1:])[::-1][min(self.k, env.M - 1) - 1]
+        ok = self.score >= rp - 1e-12; ok[0] = True
+        c = np.where(ok[None, :] & (tn <= env.deadline[:, None] + 1e-9), cost, cost + 1e9)
+        c[:, 0] = cost[:, 0]
+        x = self.place(c)
+        return x, self.interval(x, cfg["delta_cao"])
+
+    def observe(self, x, Tv):
+        dl = self.env.deadline
+        for v, l in enumerate(x):
+            if l:
+                inc = max((dl[v] - Tv[v]) / dl[v], 0.0)
+                self.score[l] = (1 - self.w) * self.score[l] + self.w * inc
 
 
 class Cao(PerTaskNominal):
@@ -600,7 +707,7 @@ class Cao(PerTaskNominal):
         x = self.fit_capacity(env, x, cost)
         self.eps = max(self.eps_min, self.eps * self.decay)
         self._state = self.lastfail.copy()
-        return x, self.cfg["delta_cao"]
+        return x, self.interval(x, self.cfg["delta_cao"])
 
     def learn(self, x, task_cost, fails):
         for v, l in enumerate(x):
@@ -619,12 +726,18 @@ def run(method_factory, cfg, seed, record_trace=False):
     ctl = method_factory(env, cfg)
     trec, erec = recovery(env, cfg)
     W = cfg["warmup"]
+    act = cfg.get("active"); full = (env.omega, env.data, env.deadline)
+    Enp = []; Tnp = []; Dcnt = {}
     E = []; Tl = []; S = []; C = []; nfail_tot = 0; ntask = 0
     succ_trace = []
     SIG = []; NOFF = []; TB = []; MK = []; QTr = []; QRr = []; QBr = []; COST = []
     for t in range(env.T):
         if env.cap_t is not None:
             env.cap = env.cap_t[t]
+        if act is not None:                      # only the first act[t] tasks are present
+            k = int(act[t]); env.N = k
+            env.omega, env.data, env.deadline = full[0][:k], full[1][:k], full[2][:k]
+            trec, erec = recovery(env, cfg)
         x, d = ctl.decide(t)
         tn, en = nominal_time_energy(env, env.bwt[t])
         fails = np.zeros(env.N, dtype=bool)
@@ -649,16 +762,20 @@ def run(method_factory, cfg, seed, record_trace=False):
         if isinstance(ctl, Cao):
             task_cost = cfg["lam_E"] * Ev + cfg["lam_T"] * Tv
             ctl.learn(x, task_cost, fails)
+        if isinstance(ctl, Fresco):
+            ctl.observe(x, Tv)
         succ_trace.append(succ)
         if t >= W:
             E.append(Eslot); Tl.append(Tslot); S.append(succ)
+            Enp.append(Eslot - cfg["kappa_e"] * fails.sum()); Tnp.append(Tslot - cfg["kappa_t"] * fails.sum())
             if n > 0:
+                Dcnt[d] = Dcnt.get(d, 0) + 1
                 C.append(Tbc)
-            SIG.append(sigma); NOFF.append(n); TB.append(Tbc if n > 0 else 0.0)
+            SIG.append(sigma); NOFF.append(n); TB.append(Tbc)
             QTr.append(ctl.QT); QRr.append(ctl.QR); QBr.append(ctl.QB)
             Erec = float((erec * fails).sum())
             COST.append(cfg["lam_E"] * (Eslot - Erec) + cfg["lam_T"] * Tslot
-                        + cfg["lam_R"] * Erec + cfg["lam_B"] * (Tbc if n > 0 else 0.0))
+                        + cfg["lam_R"] * Erec + cfg["lam_B"] * Tbc)
             if env.dag is not None:
                 done = np.zeros(env.N)
                 for v in range(env.N):
@@ -680,6 +797,8 @@ def run(method_factory, cfg, seed, record_trace=False):
                QT=float(np.mean(QTr)), QR=float(np.mean(QRr)), QB=float(np.mean(QBr)),
                QBmax=float(np.max(QBr)), cost=float(np.mean(COST)),
                makespan=float(np.mean(MK)) if MK else float("nan"))
+    out.update(energy_np=float(np.mean(Enp)), latency_np=float(np.mean(Tnp)),
+               deltas={str(k): v for k, v in sorted(Dcnt.items())})
     if record_trace:
         out["succ_trace"] = succ_trace
     return out
@@ -691,6 +810,7 @@ METHODS = {
     "Hosseinpour": lambda e, c: Hosseinpour(e, c),
     "Peng": lambda e, c: Peng(e, c),
     "Cao": lambda e, c: Cao(e, c),
+    "FRESCO": lambda e, c: Fresco(e, c),
     "PRISM-GreedyRepair": lambda e, c: PRISM(e, c, "greedy"),
     "PRISM-Exact": lambda e, c: PRISM(e, c, "exact"),
 }
@@ -703,6 +823,8 @@ EXTRA = {
     "No prediction": lambda e, c: PRISM(e, c, "greedy", pred_mode="stationary", name="No prediction"),
     "No reputation": lambda e, c: PRISM(e, c, "greedy", reputation=False, name="No reputation"),
     "No blockchain control": lambda e, c: PRISM(e, c, "greedy", abc=False, name="No ABC"),
+    "Static placement": lambda e, c: StaticPlacement(e, c),
+    "No prediction, fixed interval": lambda e, c: PRISM(e, c, "greedy", pred_mode="stationary", abc=False, name="No pred/ABC"),
     "No reliability queue": lambda e, c: PRISM(e, c, "greedy", use_qr=False, name="No Q_R"),
 }
 ALL = {**METHODS, **EXTRA}
@@ -768,6 +890,8 @@ def run_multi(method_factory, cfg, seed, G):
             ctl.feedback(t, x, d, outcomes, succ, float(np.mean(Tv > env.deadline + 1e-9)), Tb)
             if isinstance(ctl, Cao):
                 ctl.learn(x, cfg["lam_E"] * Ev + cfg["lam_T"] * Tv, fails)
+            if isinstance(ctl, Fresco):
+                ctl.observe(x, Tv)
             if t >= W:
                 acc["energy"].append(Ev.sum() + ebc(cfg, n, d)); acc["latency"].append(Tv.sum())
                 acc["success"].append(100 * succ); acc["n_off"].append(n)
